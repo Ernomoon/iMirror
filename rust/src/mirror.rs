@@ -34,9 +34,12 @@ struct St {
     hover: i32,
     scale: f64,
     pending_pid: u32,
+    want: RECT,
+    fixes: u32,
 }
 static ST: Mutex<St> = Mutex::new(St { vw: 0, vh: 0, full: false, saved: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-                                       top: false, alpha: 0, hover: -1, scale: 0.82, pending_pid: 0 });
+                                       top: false, alpha: 0, hover: -1, scale: 0.82, pending_pid: 0,
+                                       want: RECT { left: 0, top: 0, right: 0, bottom: 0 }, fixes: 0 });
 
 pub fn set_action_handler(f: Box<dyn Fn(&str) + Send + Sync>) { let _ = ACTION.set(f); }
 pub fn set_defaults(top: bool, scale: f64) { let mut s = ST.lock().unwrap(); s.top = top; if scale > 0.3 { s.scale = scale.min(0.98); } }
@@ -149,7 +152,8 @@ unsafe fn apply_shape(hwnd: HWND) {
         let (mut vw, mut vh) = (cw, (cw as f64 / a) as i32);
         if vh > ch { vh = ch; vw = (ch as f64 * a) as i32; }
         let (x, y) = (b + (cw - vw) / 2, b + (ch - vh) / 2);
-        let _ = MoveWindow(h(child), x, y, vw, vh, true);
+        ST.lock().unwrap().want = RECT { left: x, top: y, right: x + vw, bottom: y + vh };
+        let _ = SetWindowPos(h(child), None, x, y, vw, vh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         if !full {
             let rad = (radius(w, hh) - b).max(4);
             let rgn = CreateRoundRectRgn(0, 0, vw + 1, vh + 1, rad * 2, rad * 2);
@@ -159,6 +163,7 @@ unsafe fn apply_shape(hwnd: HWND) {
         }
     }
     place_bar();
+    let _ = RedrawWindow(Some(hwnd), None, None, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
 }
 
 unsafe fn resize_to(hwnd: HWND, r: RECT) {
@@ -348,9 +353,13 @@ unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             if !full {
                 let mut r = RECT::default(); let _ = GetWindowRect(hwnd, &mut r);
                 { let mut s = ST.lock().unwrap(); s.saved = r; s.full = true; }
+                SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN).0 as isize);
+                let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
                 resize_to(hwnd, monitor_rect(hwnd));
             } else {
                 let r = { let mut s = ST.lock().unwrap(); s.full = false; s.saved };
+                SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN | WS_THICKFRAME).0 as isize);
+                let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
                 resize_to(hwnd, r);
             }
             LRESULT(0)
@@ -404,6 +413,23 @@ unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             LRESULT(1)
         }
         WM_TIMER => {
+            // UxPlay's renderer may move/resize its own window: keep it exactly inside the frame
+            let child = CHILD.load(Ordering::SeqCst);
+            if child != 0 && IsWindowVisible(hwnd).as_bool() {
+                let mut cr = RECT::default();
+                let _ = GetWindowRect(h(child), &mut cr);
+                let mut pts = [POINT { x: cr.left, y: cr.top }, POINT { x: cr.right, y: cr.bottom }];
+                MapWindowPoints(None, Some(hwnd), &mut pts);
+                let want = ST.lock().unwrap().want;
+                if want.right > want.left && (pts[0].x != want.left || pts[0].y != want.top || pts[1].x != want.right || pts[1].y != want.bottom) {
+                    let n = { let mut s = ST.lock().unwrap(); s.fixes += 1; s.fixes };
+                    if n <= 5 { crate::log!("iPhone window: renderer moved video to {:?}, restoring {:?}", (pts[0].x, pts[0].y, pts[1].x, pts[1].y), (want.left, want.top, want.right, want.bottom)); }
+                    let st = GetWindowLongPtrW(h(child), GWL_STYLE);
+                    if st & WS_CHILD.0 as isize == 0 { SetWindowLongPtrW(h(child), GWL_STYLE, (WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS).0 as isize); }
+                    let _ = SetWindowPos(h(child), None, want.left, want.top, want.right - want.left, want.bottom - want.top,
+                                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                }
+            }
             // floating toolbar: fade in near the phone, fade out otherwise
             let b = BAR.load(Ordering::SeqCst);
             if b == 0 || !IsWindowVisible(hwnd).as_bool() { return LRESULT(0); }
@@ -451,6 +477,11 @@ unsafe fn run() {
     let _ = DwmSetWindowAttribute(f, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
     let none = DWMWCP_DONOTROUND;
     let _ = DwmSetWindowAttribute(f, DWMWA_WINDOW_CORNER_PREFERENCE, &none as *const _ as _, 4);
+    // no Windows 11 border/shadow around the phone shape (it left a ghost outline in fullscreen)
+    let nocolor: u32 = 0xFFFF_FFFE;
+    let _ = DwmSetWindowAttribute(f, DWMWA_BORDER_COLOR, &nocolor as *const _ as _, 4);
+    let ncr = DWMNCRP_DISABLED;
+    let _ = DwmSetWindowAttribute(f, DWMWA_NCRENDERING_POLICY, &ncr as *const _ as _, 4);
     let b = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE, w!("iMirrorPhoneBar"), w!("iMirror"),
                             WS_POPUP, 0, 0, BAR_W, BAR_H, Some(f), None, Some(inst), None).unwrap_or_default();
     let _ = SetLayeredWindowAttributes(b, COLORREF(0), 0, LWA_ALPHA);

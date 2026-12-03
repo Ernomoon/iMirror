@@ -9,7 +9,20 @@ const RULE_PORTS: &str = "iMirror AirPlay ports";
 const TCP_PORTS: &str = "7000,7001,7100,7020,7021,7120,7040,7041,7140";
 const UDP_PORTS: &str = "5353,6000,6001,7011,6020,6021,7031,6040,6041,7051";
 
+static FW_CACHE: std::sync::Mutex<Option<(std::time::Instant, std::collections::HashMap<String, bool>)>> = std::sync::Mutex::new(None);
+
+pub fn forget_firewall_cache() { *FW_CACHE.lock().unwrap() = None; }
+
 fn firewall_rules() -> std::collections::HashMap<String, bool> {
+    if let Some((t, m)) = FW_CACHE.lock().unwrap().as_ref() {
+        if t.elapsed() < Duration::from_secs(120) && m.values().filter(|v| **v).count() >= 2 { return m.clone(); }
+    }
+    let m = firewall_rules_query();
+    *FW_CACHE.lock().unwrap() = Some((std::time::Instant::now(), m.clone()));
+    m
+}
+
+fn firewall_rules_query() -> std::collections::HashMap<String, bool> {
     let mut m = std::collections::HashMap::new();
     let out = crate::util::powershell(&format!(
         "@(Get-NetFirewallRule -DisplayName '{RULE_APP}','{RULE_RX}','{RULE_PORTS}' -ErrorAction SilentlyContinue | \
@@ -34,6 +47,8 @@ fn port_listening(port: u16) -> bool {
 
 pub fn run_checks(running: bool, port: u16, mdns: &Value) -> Vec<Value> {
     let mut c = vec![];
+    // the two PowerShell queries are the slow part: run them side by side
+    let fw = std::thread::spawn(firewall_rules);
     let mut adapters = net::adapters();
     let prof = net::network_profiles();
     for a in adapters.iter_mut() { a.profile = prof.get(&a.index).cloned().unwrap_or_default(); }
@@ -65,7 +80,7 @@ pub fn run_checks(running: bool, port: u16, mdns: &Value) -> Vec<Value> {
     } else if lan.iter().any(|a| !a.profile.is_empty()) {
         c.push(json!({"id": "profile", "title": "Тип сети Windows", "state": "ok", "detail": "Частная сеть"}));
     }
-    let rules = firewall_rules();
+    let rules = fw.join().unwrap_or_default();
     if *rules.get(RULE_RX).unwrap_or(&false) && *rules.get(RULE_PORTS).unwrap_or(&false) {
         c.push(json!({"id": "fw", "title": "Брандмауэр Windows", "state": "ok", "detail": "iMirror разрешён"}));
     } else {
@@ -115,5 +130,6 @@ pub fn apply_fix(fix: &str, arg: &str) -> bool {
         }
         _ => return false,
     };
+    forget_firewall_cache();
     crate::util::powershell_elevated(&script)
 }

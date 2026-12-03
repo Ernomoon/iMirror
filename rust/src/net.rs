@@ -107,7 +107,18 @@ pub fn best(list: &[Adapter], requested_ip: &str) -> Option<Adapter> {
     v.first().map(|a| (*a).clone())
 }
 
+static PROF_CACHE: std::sync::Mutex<Option<(std::time::Instant, std::collections::HashMap<u32, String>)>> = std::sync::Mutex::new(None);
+
 pub fn network_profiles() -> std::collections::HashMap<u32, String> {
+    if let Some((t, m)) = PROF_CACHE.lock().unwrap().as_ref() {
+        if t.elapsed() < std::time::Duration::from_secs(30) && !m.is_empty() { return m.clone(); }
+    }
+    let m = network_profiles_query();
+    *PROF_CACHE.lock().unwrap() = Some((std::time::Instant::now(), m.clone()));
+    m
+}
+
+fn network_profiles_query() -> std::collections::HashMap<u32, String> {
     let mut m = std::collections::HashMap::new();
     let out = crate::util::powershell("@(Get-NetConnectionProfile | Select-Object InterfaceIndex,@{n='c';e={[string]$_.NetworkCategory}}) | ConvertTo-Json -Compress",
                                       std::time::Duration::from_secs(20)).unwrap_or_default();

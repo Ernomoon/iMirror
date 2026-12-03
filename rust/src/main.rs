@@ -203,6 +203,8 @@ fn main() {
         .build(&*window)
         .unwrap_or_else(|e| fatal(&format!("WebView2: {e}. Установите Microsoft Edge WebView2 Runtime: https://go.microsoft.com/fwlink/p/?LinkId=2124703")));
     log!("UI ready");
+    window.set_visible(true);
+    window.set_focus();
 
     // show even if the page never says it is ready
     let p3 = proxy.clone();
@@ -214,7 +216,7 @@ fn main() {
         drop(g);
         let c = core.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(700));
+            std::thread::sleep(Duration::from_millis(150));
             if auto { c.dispatch("start", &json!({})); }
             if bt { c.dispatch("control", &json!({"op": "on"})); }
         });
